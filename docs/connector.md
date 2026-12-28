@@ -85,8 +85,10 @@ missing, and what to improve, with severity levels. Treat the reports as
 sensitive: they list account names, so keep them out of version control and
 share them only with authorized readers. Files are written with mode `0600`;
 `audit-reports/` is git-ignored by default. A section that fails is recorded
-in `metadata.sections_failed` and in the report as a data gap; the overall
-status is `success` only when at least one section returned data.
+in `metadata.sections_failed` and in the report as a data gap. A timeout or
+unknown remote state stops the audit, and the remaining sections are recorded
+as `not_run`. The overall status is `success` when at least one section
+returned data, so check `metadata.sections_failed` before relying on a report.
 
 ## Read-only PowerShell examples
 

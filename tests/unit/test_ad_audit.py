@@ -1,7 +1,9 @@
 import json
 import re
+import shutil
 import stat
-from datetime import datetime
+import subprocess
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -14,8 +16,8 @@ DOMAIN_SUMMARY = json.dumps({
     "s": "domain", "NetBIOS": "TEST", "FQDN": "test.example", "DN": "DC=test,DC=example",
     "DomainMode": "Windows2016Domain", "Forest": "test.example", "ForestMode": "Windows2016Forest",
     "ForestDomains": ["test.example"], "GlobalCatalogs": ["dc1.test.example"],
-    "RecycleBin": 0, "MinPasswordLength": 7, "ComplexityEnabled": 0,
-    "PasswordHistoryCount": 2, "ReversibleEncryption": 1, "MaxPasswordAgeDays": -1,
+    "RecycleBin": 0, "MinPasswordLength": 7, "ComplexityEnabled": False,
+    "PasswordHistoryCount": 2, "ReversibleEncryption": True, "MaxPasswordAgeDays": -1,
     "MinPasswordAgeDays": 0, "LockoutThreshold": 0, "LockoutDurationMinutes": -1,
     "LockoutObservationMinutes": 10,
 })
@@ -188,3 +190,83 @@ def test_run_without_data_fails_cleanly(tmp_path: Path) -> None:
     assert final["status"] == "powershell_error"
     assert final["metadata"]["cause"] == "execution_timeout"
     assert final["metadata"]["sections_failed"]
+
+
+def _domain_findings(**values) -> dict:
+    summary = json.loads(DOMAIN_SUMMARY) | values
+    return {item["id"]: item for item in ad_audit.evaluate({"domain": {"summary": summary}}, [], False)}
+
+
+def test_evaluate_reads_json_booleans() -> None:
+    good = _domain_findings(ReversibleEncryption=False, ComplexityEnabled=True)
+    assert good["AD-PWD-01"]["severity"] == good["AD-PWD-02"]["severity"] == "ok"
+
+
+def test_evaluate_never_reports_missing_values_as_correct() -> None:
+    findings = _domain_findings(ReversibleEncryption=None, ComplexityEnabled=None, MaxPasswordAgeDays=None, RecycleBin=None)
+    for fid in ("AD-PWD-01", "AD-PWD-02", "AD-PWD-06", "AD-RB-01"):
+        assert findings[fid]["severity"] == "info"
+    assert _domain_findings(MaxPasswordAgeDays=0)["AD-PWD-06"]["severity"] == "high"
+
+
+@pytest.mark.parametrize("counts, severity", [
+    ({}, "ok"), ({"Over12h": 1}, "medium"), ({"Over12h": 1, "Over48h": 1}, "high"), ({"NoSuccess": 1}, "high"),
+])
+def test_evaluate_replication_delay(counts: dict, severity: str) -> None:
+    data = {"replication": {"summary": {"Partners": 5} | counts, "items": {}}}
+    findings = {item["id"]: item for item in ad_audit.evaluate(data, [], False)}
+    assert findings["AD-REP-01"]["severity"] == severity
+    assert "AD-REP-03" not in findings
+
+
+def test_evaluate_reports_partial_replication_coverage() -> None:
+    data = {"replication": {"summary": {"Partners": 5, "BindErrors": 1}, "items": {}}}
+    findings = {item["id"]: item for item in ad_audit.evaluate(data, [], False)}
+    assert findings["AD-REP-03"]["severity"] == "medium"
+
+
+def test_run_records_sections_skipped_after_timeout(tmp_path: Path) -> None:
+    names = [name for name, _ in ad_audit.SECTIONS]
+    first = result("success", "lab")
+    first["output"] = [DOMAIN_SUMMARY]
+    second = result("timeout", "lab")
+    second["metadata"]["cause"] = "execution_timeout"
+    host = type("H", (), {"hostname": "dc.test.example"})()
+    with (tmp_path / "audit.jsonl").open("a") as handle:
+        final = ad_audit.run("lab", host, None, tmp_path / "out", result("not_started", "lab", "rid"),
+                             handle.fileno(), Mock(side_effect=[first, second]))
+    failed = final["metadata"]["sections_failed"]
+    assert [item["section"] for item in failed] == names[1:]
+    assert {item["status"] for item in failed[1:]} == {"not_run"}
+    assert "Sección sin datos: machine" in Path(final["metadata"]["reports"]["markdown"]).read_text(encoding="utf-8")
+
+
+# Shape captured from a Spanish Windows Server; names are fictional.
+REPADMIN_HEADER = ("showrepl_COLUMNS,Sitio DSA de destino,DSA de destino,Contexto de nomenclatura,Sitio DSA de origen,"
+                   "DSA de origen,Tipo de transporte,N£mero de errores,éltima vez con error,éltima vez correcta,éltimo estado de error")
+
+
+def _pwsh(script: str, path: Path) -> list[dict]:
+    path.write_text(script, encoding="utf-8-sig")
+    done = subprocess.run([shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-File", str(path)],
+                          capture_output=True, text=True, timeout=60, check=True)
+    return [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+
+
+@pytest.mark.skipif(not shutil.which("pwsh"), reason="PowerShell is not installed")
+def test_replication_script_reads_repadmin_columns(tmp_path: Path) -> None:
+    def row(partition: str, failures: int, failed: str, hours: int | None, status: int) -> str:
+        success = "0" if hours is None else (datetime.now() - timedelta(hours=hours, minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+        return f'showrepl_INFO,Site,DC1,"{partition}",Site,DC2,RPC,{failures},{failed},{success},{status}'
+
+    recent = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    rows = [REPADMIN_HEADER, row("DC=test,DC=example", 0, "0", 1, 0), row("CN=Configuration,DC=test,DC=example", 0, "0", 13, 0),
+            row("CN=Schema,DC=test,DC=example", 7, recent, 72, 1722), row("DC=DomainDnsZones,DC=test,DC=example", 3, recent, None, 5),
+            "showrepl_ERROR,Site,DC3,0x5"]
+    stub = "function repadmin.exe {\n@'\n" + "\n".join(rows) + "\n'@ -split \"`n\"\n}\n"
+    summary, *items = _pwsh(stub + dict(ad_audit.SECTIONS)["replication"], tmp_path / "audit.ps1")
+    assert summary == {"s": "replication", "Partners": 4, "Over12h": 2, "Over48h": 1, "NoSuccess": 1,
+                       "WithFailures": 2, "BindErrors": 1, "Unparsed": 0}
+    assert [(item["Partner"], item["HoursSince"], item["Failures"]) for item in items] == [
+        ("DC2 -> DC1", None, 3), ("DC2 -> DC1", 72, 7), ("DC2 -> DC1", 13, 0)]
+    assert items[1]["Partition"] == "CN=Schema,DC=test,DC=example"

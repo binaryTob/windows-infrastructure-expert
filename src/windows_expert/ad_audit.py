@@ -28,7 +28,8 @@ $maxAge = [long]$p.MaxPasswordAge.TotalDays
 if ($maxAge -gt 100000) { $maxAge = -1 }
 $lockMin = [long]$p.LockoutDuration.TotalMinutes
 if ($lockMin -gt 100000) { $lockMin = -1 }
-$rb = [int]($f.OptionalFeatures -contains [Guid]'766ddcd8-acd0-4305-9315-4df5034d2fac')
+$rb = $null
+try { $rb = [int](@((Get-ADOptionalFeature -Identity 'Recycle Bin Feature').EnabledScopes).Count -gt 0) } catch { $rb = $null }
 [pscustomobject]@{
   s = 'domain'; NetBIOS = [string]$d.NetBIOSName; FQDN = [string]$d.DNSRoot; DN = [string]$d.DistinguishedName
   DomainMode = [string]$d.DomainMode; Forest = [string]$f.Name; ForestMode = [string]$f.ForestMode
@@ -58,8 +59,14 @@ $dcs | ForEach-Object {
 _REPLICATION_SCRIPT = r"""
 $ErrorActionPreference = 'Continue'
 $raw = @(repadmin.exe /showrepl * /csv 2>$null | Where-Object { $_ -is [string] })
-$csv = @($raw | ConvertFrom-Csv)
+# Headers are localized, so columns are read by position: 0 record type, 1-2 destination
+# site and DSA, 3 naming context, 4-5 source site and DSA, 6 transport, 7 failure count,
+# 8 last failure time, 9 last success time, 10 last failure status.
+$csv = @($raw | ConvertFrom-Csv -Header c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10)
+$partners = 0
 $bindErrors = 0
+$unparsed = 0
+$noSuccess = 0
 $over12 = 0
 $over48 = 0
 $failed = 0
@@ -67,30 +74,27 @@ $staleItems = @()
 $now = Get-Date
 $invariant = [Globalization.CultureInfo]::InvariantCulture
 foreach ($row in $csv) {
-  $props = @($row.PSObject.Properties | ForEach-Object { [string]$_.Value })
-  if ($props[0] -eq 'showrepl_ERROR') { $bindErrors++; continue }
-  if ($props.Count -lt 3) { continue }
+  if ($row.c0 -eq 'showrepl_COLUMNS') { continue }
+  if ($row.c0 -eq 'showrepl_ERROR') { $bindErrors++; continue }
   $failures = 0
-  [void][int]::TryParse($props[$props.Count - 1], [ref]$failures)
+  if ($row.c0 -ne 'showrepl_INFO' -or -not [int]::TryParse([string]$row.c7, [ref]$failures)) { $unparsed++; continue }
+  $partners++
   if ($failures -gt 0) { $failed++ }
-  $success = $null
-  $stamp = $props[$props.Count - 3]
-  if ($stamp -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$') {
-    try { $success = [datetime]::ParseExact($stamp, 'yyyy-MM-dd HH:mm:ss', $invariant) } catch { $success = $null }
+  $hours = $null
+  if ($row.c9 -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$') {
+    try { $hours = [math]::Floor($now.Subtract([datetime]::ParseExact($row.c9, 'yyyy-MM-dd HH:mm:ss', $invariant)).TotalHours) } catch { $hours = $null }
   }
-  if ($success) {
-    $hours = [long]($now.Subtract($success).TotalHours)
-    if ($hours -gt 48) { $over48++ }
-    if ($hours -gt 12) {
-      $over12++
-      $staleItems += [pscustomobject]@{ Partner = $props[0] + '/' + $props[1]; Partition = $props[$props.Count - 4]
-        HoursSince = $hours; Failures = $failures }
-    }
+  if ($null -eq $hours) { $noSuccess++ }
+  elseif ($hours -ge 48) { $over48++; $over12++ }
+  elseif ($hours -ge 12) { $over12++ }
+  if ($null -eq $hours -or $hours -ge 12 -or $failures -gt 0) {
+    $staleItems += [pscustomobject]@{ Partner = [string]$row.c5 + ' -> ' + [string]$row.c2; Partition = $row.c3
+      HoursSince = $hours; Failures = $failures; Sort = $(if ($null -eq $hours) { [double]::MaxValue } else { $hours }) }
   }
 }
-[pscustomobject]@{ s = 'replication'; Partners = ($csv.Count - $bindErrors); Over12h = $over12
-  Over48h = $over48; WithFailures = $failed; BindErrors = $bindErrors } | ConvertTo-Json -Compress
-$staleItems | Select-Object -First 15 | ForEach-Object {
+[pscustomobject]@{ s = 'replication'; Partners = $partners; Over12h = $over12; Over48h = $over48
+  NoSuccess = $noSuccess; WithFailures = $failed; BindErrors = $bindErrors; Unparsed = $unparsed } | ConvertTo-Json -Compress
+$staleItems | Sort-Object Sort -Descending | Select-Object -First 15 | ForEach-Object {
   [pscustomobject]@{ s = 'replication'; k = 'stale'; Partner = [string]$_.Partner
     Partition = [string]$_.Partition; HoursSince = $_.HoursSince; Failures = $_.Failures } | ConvertTo-Json -Compress
 }
@@ -268,6 +272,17 @@ def _number(summary: dict[str, Any] | None, key: str) -> int | None:
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _flag(summary: dict[str, Any] | None, key: str) -> bool | None:
+    """Read a switch that ConvertTo-Json emits as true/false or the scripts cast to 0/1."""
+    value = summary.get(key) if isinstance(summary, dict) else None
+    return bool(value) if isinstance(value, (bool, int)) else None
+
+
+def _unverified(fid: str, control: str) -> dict[str, Any]:
+    return _finding(fid, "info", f"No verificado: {control}", ["El servidor no devolvió un valor utilizable."],
+        "Comprobar el valor directamente; la ausencia del dato no indica un estado correcto.")
+
+
 def _text(summary: dict[str, Any] | None, key: str) -> str | None:
     if not isinstance(summary, dict):
         return None
@@ -290,19 +305,23 @@ def evaluate(data: dict[str, Any], sections_failed: list[dict[str, Any]], trunca
 
     domain = data.get("domain", {}).get("summary")
     if domain:
-        reversible = _number(domain, "ReversibleEncryption")
-        if reversible == 1:
+        reversible = _flag(domain, "ReversibleEncryption")
+        if reversible:
             findings.append(_finding("AD-PWD-01", "high", "Cifrado reversible de contraseñas habilitado",
                 ["La directiva de contraseñas predeterminada del dominio guarda las contraseñas con cifrado reversible."],
                 "Desactivar 'Almacenar contraseñas con cifrado reversible' en la Default Domain Policy."))
         elif reversible is not None:
             findings.append(_finding("AD-PWD-01", "ok", "Cifrado reversible deshabilitado", [], ""))
-        complexity = _number(domain, "ComplexityEnabled")
-        if complexity == 0:
+        else:
+            findings.append(_unverified("AD-PWD-01", "cifrado reversible de contraseñas"))
+        complexity = _flag(domain, "ComplexityEnabled")
+        if complexity is False:
             findings.append(_finding("AD-PWD-02", "high", "Complejidad de contraseñas deshabilitada",
                 ["La directiva predeterminada no exige complejidad."], "Habilitar la exigencia de complejidad."))
         elif complexity is not None:
             findings.append(_finding("AD-PWD-02", "ok", "Complejidad de contraseñas habilitada", [], ""))
+        else:
+            findings.append(_unverified("AD-PWD-02", "complejidad de contraseñas"))
         minimum = _number(domain, "MinPasswordLength")
         if minimum is not None:
             if minimum < 8:
@@ -325,18 +344,23 @@ def evaluate(data: dict[str, Any], sections_failed: list[dict[str, Any]], trunca
         elif lockout is not None:
             findings.append(_finding("AD-PWD-05", "ok", f"Bloqueo de cuentas configurado ({lockout} intentos)", [], ""))
         max_age = _number(domain, "MaxPasswordAgeDays")
-        if max_age == -1:
+        if max_age is None:
+            findings.append(_unverified("AD-PWD-06", "vigencia máxima de contraseña"))
+        elif max_age <= 0:  # The policy value 0 also means that passwords never expire.
             findings.append(_finding("AD-PWD-06", "high", "Las contraseñas no caducan nunca (directiva de dominio)",
                 [], "Definir una vigencia máxima de contraseñas o documentar el uso de fine-grained password policies."))
-        elif max_age is not None and max_age > 730:
+        elif max_age > 730:
             findings.append(_finding("AD-PWD-06", "low", f"Vigencia máxima de contraseña muy extensa ({max_age} días)", [], ""))
         else:
             findings.append(_finding("AD-PWD-06", "ok", f"Vigencia máxima de contraseña definida ({max_age} días)", [], ""))
-        if _number(domain, "RecycleBin") == 0:
+        recycle_bin = _flag(domain, "RecycleBin")
+        if recycle_bin is False:
             findings.append(_finding("AD-RB-01", "low", "Papelera de reciclaje de AD deshabilitada",
                 [], "Habilitar la Active Directory Recycle Bin para recuperación de objetos borrados."))
-        elif _number(domain, "RecycleBin") == 1:
+        elif recycle_bin:
             findings.append(_finding("AD-RB-01", "ok", "Papelera de reciclaje de AD habilitada", [], ""))
+        else:
+            findings.append(_unverified("AD-RB-01", "papelera de reciclaje de AD"))
         mode = _text(domain, "DomainMode") or ""
         if mode and not re.search(r"201[6-9]|202[0-9]", mode):
             findings.append(_finding("AD-FL-01", "low", f"Nivel funcional del dominio: {mode}",
@@ -361,28 +385,38 @@ def evaluate(data: dict[str, Any], sections_failed: list[dict[str, Any]], trunca
         bind_errors = _number(replication, "BindErrors") or 0
         over48 = _number(replication, "Over48h") or 0
         over12 = _number(replication, "Over12h") or 0
+        no_success = _number(replication, "NoSuccess") or 0
+        unparsed = _number(replication, "Unparsed") or 0
         failures = _number(replication, "WithFailures") or 0
-        if not partners and not bind_errors:
+        evidence = []
+        for item in data["replication"].get("items", {}).get("stale", [])[:10]:
+            hours = item.get("HoursSince")
+            age = "sin éxito registrado" if hours is None else f"último éxito hace {hours} h"
+            evidence.append(f"{item.get('Partner', '?')} ({item.get('Partition', '?')}): {age}, {item.get('Failures', '?')} fallo(s).")
+        if not partners and not bind_errors and not unparsed:
             findings.append(_finding("AD-REP-01", "info", "No se obtuvieron socios de replicación",
                 ["El servidor puede no ser un controlador de dominio o repadmin no está disponible."],
                 "Ejecutar la auditoría contra un controlador de dominio."))
-        elif not partners and bind_errors:
+        elif not partners:
             findings.append(_finding("AD-REP-01", "medium",
-                f"La replicación no pudo verificarse ({bind_errors} vínculo(s) denegado(s))",
-                ["repadmin reporta DsBind denegado para la identidad operadora."],
+                f"La replicación no pudo verificarse ({bind_errors} error(es) de repadmin, {unparsed} fila(s) no reconocidas)",
+                ["repadmin no devolvió ningún vínculo legible para la identidad operadora."],
                 "Repetir la verificación de replicación con una identidad con permisos de lectura de replicación."))
-        elif over48:
-            findings.append(_finding("AD-REP-01", "high", f"{over48} socia(s) de replicación sin éxito hace más de 48 h",
-                [f"{item.get('Partner', '?')} ({item.get('Partition', '?')}) hace {item.get('HoursSince', '?')} h."
-                 for item in data["replication"]["items"].get("stale", [])[:10]],
-                "Investigar la replicación de Active Directory (repadmin /showrepl en el DC)."))
+        elif over48 or no_success:
+            findings.append(_finding("AD-REP-01", "high",
+                f"{over48 + no_success} vínculo(s) de replicación sin éxito hace más de 48 h o sin éxito registrado",
+                evidence, "Investigar la replicación de Active Directory (repadmin /showrepl en el DC)."))
         elif over12:
-            findings.append(_finding("AD-REP-01", "medium", f"{over12} socia(s) de replicación con más de 12 h de atraso", [], ""))
+            findings.append(_finding("AD-REP-01", "medium", f"{over12} socia(s) de replicación con más de 12 h de atraso", evidence, ""))
         else:
-            findings.append(_finding("AD-REP-01", "ok", "Replicación al día (sin atrasos de más de 12 h)", [], ""))
+            findings.append(_finding("AD-REP-01", "ok", "Replicación al día en los vínculos leídos (sin atrasos de más de 12 h)", [], ""))
+        if partners and (bind_errors or unparsed):
+            findings.append(_finding("AD-REP-03", "medium",
+                f"Verificación de replicación parcial: {bind_errors} error(es) de repadmin, {unparsed} fila(s) no reconocidas",
+                [], "Repetir contra cada DC autorizado con permisos de lectura de replicación."))
         if failures:
             findings.append(_finding("AD-REP-02", "medium", f"{failures} socia(s) con intentos de replicación fallidos",
-                [], "Revisar el estado de replicación y los eventos NTDS Frs/Dfsr."))
+                evidence, "Revisar el estado de replicación y los eventos NTDS Frs/Dfsr."))
 
     users = data.get("users", {})
     usum = users.get("summary")
@@ -612,12 +646,13 @@ def build_markdown(alias: str, hostname: str, data: dict[str, Any], findings: li
     if replication.get("summary"):
         summary = replication["summary"]
         lines += ["", "### Replicación", "", *_table(
-            ["Socias", "Atraso > 12 h", "Atraso > 48 h", "Con fallos"],
-            [[summary.get("Partners"), summary.get("Over12h"), summary.get("Over48h"), summary.get("WithFailures")]])]
+            ["Socias", "Atraso > 12 h", "Atraso > 48 h", "Sin éxito registrado", "Con fallos", "Errores de repadmin"],
+            [[summary.get("Partners"), summary.get("Over12h"), summary.get("Over48h"), summary.get("NoSuccess"),
+                summary.get("WithFailures"), summary.get("BindErrors")]])]
         stale = replication.get("items", {}).get("stale", [])
         if stale:
             lines += ["", *_table(["Socia", "Partición", "Horas sin replicar", "Fallos"],
-                [[_short_dn(item.get("Partner")), _short_dn(item.get("Partition"), 2), item.get("HoursSince"), item.get("Failures")] for item in stale])]
+                [[item.get("Partner"), item.get("Partition"), item.get("HoursSince"), item.get("Failures")] for item in stale])]
     usum = data.get("users", {}).get("summary")
     if usum:
         lines += ["", "### Cuentas", "", *_table(
@@ -670,13 +705,6 @@ def build_markdown(alias: str, hostname: str, data: dict[str, Any], findings: li
         "",
     ]
     return "\n".join(lines)
-
-
-def _short_dn(value: Any, parts: int = 1) -> Any:
-    if not isinstance(value, str):
-        return value
-    pieces = [piece for piece in value.split(",") if piece]
-    return ",".join(pieces[-parts:]) if pieces else value
 
 
 _SEV_CLASS = {"Críticos": "sev-critical", "Altos": "sev-high", "Medios": "sev-medium", "Bajos": "sev-low", "Informativos": "sev-info"}
@@ -788,7 +816,7 @@ def run(alias: str, host: Any, timeout: int | None, output: Path | None, respons
     data: dict[str, Any] = {}
     sections_failed: list[dict[str, Any]] = []
     truncated_flags: list[bool] = []
-    for name, script in SECTIONS:
+    for position, (name, script) in enumerate(SECTIONS):
         section_response = execution_result("started", alias, str(uuid4()))
         from .audit import record
 
@@ -812,7 +840,9 @@ def run(alias: str, host: Any, timeout: int | None, output: Path | None, respons
                 "error": message[:300] if message else None,
             })
         if section_response["status"] in ("timeout", "remote_state_unknown"):
-            # Keep the overall deadline honest: stop collecting further sections.
+            # Stop collecting, but report every section that never ran.
+            sections_failed += [{"section": skipped, "status": "not_run", "cause": f"stopped_after_{name}"}
+                                for skipped, _ in SECTIONS[position + 1:]]
             break
     if not data:
         cause = sections_failed[0]["cause"] if sections_failed else "no_data"

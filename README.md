@@ -16,7 +16,7 @@ Use it with Windows Server roles such as Active Directory Domain Services and do
 You need Linux with **Python 3.11+** and [MIT Kerberos/GSSAPI packages](docs/winrm-setup.md#install-on-linux). Use an authorized server with **Windows PowerShell 5.1**, a WinRM HTTPS listener, a certificate that matches its DNS name, and a PowerShell endpoint that permits your domain account. Windows does not need Python.
 
 ```bash
-git clone https://github.com/binaryTob/windows-infraestructure-expert.git windows-infrastructure-expert
+git clone https://github.com/binaryTob/windows-infrastructure-expert.git
 cd windows-infrastructure-expert
 python3 -m venv .venv
 source .venv/bin/activate

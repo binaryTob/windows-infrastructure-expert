@@ -32,7 +32,7 @@ The packages above provide the compiler, headers, and `krb5-config`. The
 Linux client can stay outside the domain; Windows does not need Python.
 
 ```bash
-git clone https://github.com/binaryTob/windows-infraestructure-expert.git windows-infrastructure-expert
+git clone https://github.com/binaryTob/windows-infrastructure-expert.git
 cd windows-infrastructure-expert
 python3 -m venv .venv
 source .venv/bin/activate

@@ -1,7 +1,6 @@
 # Playbook: Rotación doble de `krbtgt`
 
-Para invalidar Golden Tickets forjadas con un hash de `krbtgt` robado (o con
-deshabilitar la última rotación), se requiere **dos resets consecutivos del
+Para invalidar Golden Tickets forjados con un hash de `krbtgt` robado se requieren **dos resets consecutivos del
 password de la cuenta `krbtgt`**, con una separación mínima mayor al lifetime
 máximo de tickets (10-12 h es un criterio aceptado) y con el reinicio de los DCs
 *entre* ambos si coincide.

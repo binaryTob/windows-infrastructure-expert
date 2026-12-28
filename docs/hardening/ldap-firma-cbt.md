@@ -1,9 +1,7 @@
 # Playbook: Endurecimiento LDAP en DCs (firma obligatoria + channel binding)
 
 Procedimiento para exigir firma LDAP y channel binding en controladores de dominio
-Windows Server, con prueba por fases y rollback de un comando. Destilado de un
-despliegue real sobre Server 2019 con clientes: firewall LDAP (LDAPS), terminal de
-acceso remoto, file servers y workstations.
+Windows Server, con prueba por fases y rollback de un comando.
 
 > Ventana de cambio: sin reinicio. `LDAPServerIntegrity` y `LdapEnforceChannelBinding`
 > se aplican en caliente. Los cambios son inmediatos y reversibles.
@@ -20,20 +18,30 @@ acceso remoto, file servers y workstations.
 ## Fase 0 — Telemetría de diagnóstico
 
 ```powershell
-# En cada DC: registrar eventos 1644 (binds sin firma) y 1535 (sin CBT)
-Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Diagnostics" `
-  -Name "15 Field Engineering" -Value 5 -Type DWord
+# En cada DC: identificar por cliente los binds que se romperían
 Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Diagnostics" `
   -Name "16 LDAP Interface Events" -Value 2 -Type DWord
+
+Get-WinEvent -FilterHashtable @{ LogName = "Directory Service"; Id = 2887,2888,2889,3039,3040
+  StartTime = (Get-Date).AddDays(-1) } -MaxEvents 200 | Select-Object TimeCreated, Id, Message
 ```
 
-Leer con `Get-WinEvent -LogName "Directory Service"` filtrando Id 1644/1535.
-Consultar el visor de eventos del DC para ver el registro detallado por cliente.
+| Evento | Qué indica |
+|---|---|
+| 2889 | IP e identidad de un cliente que hizo bind en 389 sin firma. Requiere el nivel 2 |
+| 2887 / 2888 | Total diario de binds sin protección completados / rechazados |
+| 3039 | Cliente que falló la validación de channel binding. Requiere el nivel 2 y la política en 1 o 2 |
+| 3040 | Total diario de binds LDAPS sin protección, con la política en 0 |
+
+No avanzar mientras haya clientes en 2889 sin migrar. El evento 1644 (`15 Field
+Engineering`) registra búsquedas costosas: no sirve para esto y genera mucho volumen.
+Referencia: [KB4520412](https://support.microsoft.com/help/4520412/2020-ldap-channel-binding-and-ldap-signing-requirements-for-windows).
 
 ## Fase 1 — Firma obligatoria (piloto en UN DC)
 
 ```powershell
 # Backup de las claves actuales (rollback inmediato)
+New-Item -ItemType Directory -Force C:\Windows\Temp\ldap-pilot | Out-Null
 reg export "HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters" `
   C:\Windows\Temp\ldap-pilot\ntds_parameters.reg /y
 
@@ -42,29 +50,40 @@ Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters" `
   -Name "LDAPServerIntegrity" -Value 2 -Type DWord
 ```
 
-Pruebas sintéticas (en el DC piloto):
+Pruebas sintéticas, desde un equipo del dominio. Usan una cuenta **inexistente**: no
+exponen credenciales ni bloquean usuarios. Lo que importa es el código de error, porque
+un simple "falló" también ocurre cuando la firma no se exige:
 
 ```powershell
-# 1) Simple bind EN CLARO (389 sin TLS): debe FALLAR
-try {
-  $de = New-Object System.DirectoryServices.DirectoryEntry(
-    "LDAP://localhost:389/DC=Example,DC=test", "usuario", "ClaveIncorrecta!",
-    [System.DirectoryServices.AuthenticationTypes]::None)
-  $dummy = $de.Properties["distinguishedName"].Value
-  Write-Host "ALERTA: el bind en claro fue aceptado"
-} catch { Write-Host "OK: rechazado ($($_.Exception.GetBaseException().Message))" }
-
-# 2) Bind Kerberos firmado: debe FUNCIONAR
-Get-ADUser -Filter { sAMAccountName -eq "cuenta_existente" } | Out-Null
-
-# 3) Simple bind sobre TLS (636): debe FUNCIONAR (mecanismo de appliances)
-$de = New-Object System.DirectoryServices.DirectoryEntry(
-  "LDAP://localhost:636/RootDSE", $null, $null,
-  [System.DirectoryServices.AuthenticationTypes]::SecureSocketsLayer)
-$de.Properties["defaultNamingContext"].Value
+Add-Type -AssemblyName System.DirectoryServices.Protocols
+function Test-SimpleBind([string]$Server, [int]$Port, [bool]$Tls) {
+  $id = New-Object System.DirectoryServices.Protocols.LdapDirectoryIdentifier($Server, $Port)
+  $cred = New-Object System.Net.NetworkCredential("prueba-inexistente@example.test", "no-es-una-clave")
+  $ldap = New-Object System.DirectoryServices.Protocols.LdapConnection($id, $cred,
+    [System.DirectoryServices.Protocols.AuthType]::Basic)
+  $ldap.SessionOptions.ProtocolVersion = 3
+  $ldap.SessionOptions.SecureSocketLayer = $Tls
+  try { $ldap.Bind(); "bind aceptado: revisar" }
+  catch { $_.Exception.GetBaseException().ErrorCode }
+  finally { $ldap.Dispose() }
+}
+Test-SimpleBind "dc.example.test" 389 $false   # antes: 49 · después: 8
+Test-SimpleBind "dc.example.test" 636 $true    # antes y después: 49
 ```
 
-Soak 24 h: revisar 1644 en el DC piloto. Si un cliente binda en claro, migrarlo a
+- **8** (`strongAuthRequired`): el DC exige firma y rechaza el bind antes de validar la clave.
+- **49** (`invalidCredentials`): el DC llegó a evaluar la clave. En 389 significa que la
+  firma **no** se exige; en 636, que TLS y el simple bind funcionan.
+- Otro código (por ejemplo 81, servidor no disponible) no es concluyente.
+
+Ejecutarla **antes** del cambio: si en 389 no devuelve 49, la prueba no sirve como control.
+Verificar además que Kerberos firmado sigue funcionando:
+
+```powershell
+Get-ADUser -Filter { sAMAccountName -eq "cuenta_existente" } | Out-Null
+```
+
+Soak 24 h: revisar 2888 y 2889 en el DC piloto. Si un cliente binda en claro, migrarlo a
 LDAPS (conexión 636) antes de continuar; si el appliance usa LDAP + TLS propio
 (startTLS), probarlo también. Validar el flujo real del appliance (login VPN /
 acceso de usuario) antes de pasar al segundo DC.
@@ -72,13 +91,17 @@ acceso de usuario) antes de pasar al segundo DC.
 ## Fase 2 — Channel binding en el DC piloto
 
 ```powershell
+# 1 = cuando el cliente lo soporta: permite observar los fallos en 3039
+Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters" `
+  -Name "LdapEnforceChannelBinding" -Value 1 -Type DWord
+# 2 = siempre: solo cuando 3039 quede sin clientes legítimos
 Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters" `
   -Name "LdapEnforceChannelBinding" -Value 2 -Type DWord
 ```
 
-Repetir la prueba del cliente real (login VPN, bind del appliance). Eventos 1535
-`NO_OBJECT` sobre dominios DNS externos son lookups benignos; los rechazos reales
-aparecen como error de autenticación `0x80090346`.
+Aplicar cada valor por separado, con su período de observación, y repetir la prueba del
+cliente real (login VPN, bind del appliance). Los rechazos aparecen en 3039 y, del lado del
+cliente, como error `0x80090346`.
 
 ## Fase 3 — Segundo DC (los mismos pasos) y cierre
 
@@ -88,7 +111,7 @@ telemetría de diagnóstico (valores 0/eliminados).
 ## Rollback
 
 ```powershell
-# Restaurar backup
+# Restaurar backup (no borra los valores que no existían antes)
 reg import C:\Windows\Temp\ldap-pilot\ntds_parameters.reg
 # o manualmente:
 Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters" `

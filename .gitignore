@@ -17,3 +17,8 @@ krb5cc_*
 audit-reports/
 .env
 .env.*
+# Local working files
+/tmp/
+# DR runbooks: only the sanitized template is tracked
+/docs/dr/*
+!/docs/dr/runbook-recuperacion-template.*
